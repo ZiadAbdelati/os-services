@@ -126,7 +126,7 @@ void ipkvm_encoder_close(ipkvm_encoder *e) {
 }
 
 static ipkvm_encoder *open_encoder(const char *name, int width, int height, int fps, int kbps,
-                                   int low_power) {
+                                   int low_power, int h264_level) {
   const AVCodec *codec = avcodec_find_encoder_by_name(name);
   ipkvm_encoder *e = av_mallocz(sizeof *e);
   if (!codec || !e || width % 2 || height % 2)
@@ -163,6 +163,12 @@ static ipkvm_encoder *open_encoder(const char *name, int width, int height, int 
   c->profile = named(name, "h264") ? AV_PROFILE_H264_HIGH : AV_PROFILE_HEVC_MAIN;
   if (set_vendor_options(c, name, low_power) < 0)
     goto fail;
+  // Intel VideoToolbox increases the default reference count at higher
+  // levels. A single reference lets its hardware decoder play these levels.
+  if (h264_level &&
+      (av_opt_set_int(c->priv_data, "level", h264_level, 0) < 0 ||
+       set(c->priv_data, "max_ref_frames", "1") < 0))
+    goto fail;
   int ret = avcodec_open2(c, codec, NULL);
   if (ret < 0) {
     fprintf(stderr, "%s did not open: %s\n", name, av_err2str(ret));
@@ -190,11 +196,11 @@ fail:
 // in H.264 and 45 ms in H.265, against 13.5 ms and 6.7 ms. Older GPUs lack
 // the first one for some codecs.
 ipkvm_encoder *ipkvm_encoder_open(const char *name, int width, int height, int fps, int kbps,
-                                  int *y_stride, int *uv_offset, int *uv_stride) {
+                                  int h264_level, int *y_stride, int *uv_offset, int *uv_stride) {
   av_log_set_level(AV_LOG_ERROR);
-  ipkvm_encoder *e = open_encoder(name, width, height, fps, kbps, 1);
+  ipkvm_encoder *e = open_encoder(name, width, height, fps, kbps, 1, h264_level);
   if (!e && named(name, "qsv"))
-    e = open_encoder(name, width, height, fps, kbps, 0);
+    e = open_encoder(name, width, height, fps, kbps, 0, h264_level);
   if (!e)
     return NULL;
   *y_stride = e->frame->linesize[0];
