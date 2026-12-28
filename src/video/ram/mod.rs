@@ -149,32 +149,26 @@ impl FrameMailbox {
         self.available.notify_one();
     }
 
-    /// The newest frame once encoding is eligible. Leave a frame in the
-    /// mailbox during a rate-limit interval so a newer frame can replace it.
-    fn pop_timeout(&self, timeout: Duration, ready_at: Option<Instant>) -> Option<FrameJob> {
+    /// The newest frame, or None when the timeout elapses or a wake ends
+    /// the wait.
+    fn pop_timeout(&self, timeout: Duration) -> Option<FrameJob> {
         let slot = self.slot.lock().unwrap();
-        let ready = || ready_at.is_none_or(|at| Instant::now() >= at);
-        let wait = ready_at.map_or(timeout, |at| {
-            let until_ready = at.saturating_duration_since(Instant::now());
-            if until_ready.is_zero() {
-                timeout
-            } else {
-                timeout.min(until_ready)
-            }
-        });
         // A condition variable can wake before the timeout with nothing to
         // report; only a frame or a wake ends the wait early.
         let (mut slot, _) = self
             .available
-            .wait_timeout_while(slot, wait, |slot| {
-                (slot.is_none() || !ready()) && !self.woken.load(Ordering::Relaxed)
+            .wait_timeout_while(slot, timeout, |slot| {
+                slot.is_none() && !self.woken.load(Ordering::Relaxed)
             })
             .unwrap();
         self.woken.store(false, Ordering::Relaxed);
-        if ready() {
-            slot.take()
-        } else {
-            None
+        slot.take()
+    }
+
+    /// Drops any frame that has not been taken yet, recycling its buffer.
+    fn clear(&self) {
+        if let Some(job) = self.slot.lock().unwrap().take() {
+            self.recycle(job.nv12);
         }
     }
 
@@ -214,6 +208,8 @@ pub struct RamPipeline {
     stages: StageWindow,
     /// The newest frame of the stream, kept for a snapshot.
     newest: Option<FrameJob>,
+    /// Whether `newest` has not been offered to the encoder yet.
+    pending_encode: bool,
     snapshots: Snapshots,
 }
 
@@ -231,6 +227,7 @@ impl RamPipeline {
             last_idr: None,
             stages: StageWindow::new(),
             newest: None,
+            pending_encode: false,
             snapshots: Snapshots::new(),
         }
     }
@@ -260,6 +257,7 @@ impl RamPipeline {
     fn replace_encoder(&mut self, encoder: VideoEncoder) {
         self.encoder = Some(encoder);
         self.next_emit = None;
+        self.pending_encode = false;
     }
 
     /// Frames the cap drops return false.
@@ -339,21 +337,61 @@ impl RamPipeline {
 }
 
 impl RamPipeline {
-    /// Keeps the frame as the newest picture of the stream, in place of
-    /// the one before. A frame with other dimensions predates a
-    /// reconfigure and is not kept.
-    fn keep(&mut self, job: FrameJob) {
+    /// Stores the latest frame for snapshots immediately and marks it for
+    /// encoding. Frames with other dimensions predate a reconfigure and are
+    /// discarded.
+    fn accept(&mut self, job: FrameJob) {
+        if (job.width, job.height) != self.dims {
+            self.frames.recycle(job.nv12);
+            return;
+        }
         if job.fresh {
             self.snapshots.picture_changed();
         }
-        let replaced = if (job.width, job.height) == self.dims {
-            self.newest.replace(job)
-        } else {
-            Some(job)
-        };
-        if let Some(job) = replaced {
-            self.frames.recycle(job.nv12);
+        if let Some(previous) = self.newest.replace(job) {
+            if self.pending_encode {
+                self.stages.record_capped(previous.capture_wait);
+                if let Some(newest) = self.newest.as_mut() {
+                    newest.fresh |= previous.fresh;
+                    newest.keyframe_resend |= previous.keyframe_resend;
+                }
+            }
+            self.frames.recycle(previous.nv12);
         }
+        self.pending_encode = self.encoder.is_some();
+    }
+
+    /// Time until a retained Intel H.264 frame can be encoded, if one is
+    /// waiting for the frame-rate cap.
+    fn encode_due_in(&self) -> Option<Duration> {
+        if !self.pending_encode || !ffmpeg::limits_intel_h264(self.codec) {
+            return None;
+        }
+        let at = self.next_emit?;
+        Some(at.saturating_duration_since(Instant::now()))
+    }
+
+    /// Encodes the pending frame once its slot is open. Returns true when an
+    /// encode attempt ran.
+    fn flush_pending(&mut self, wire: &mut Wire) -> bool {
+        if !self.pending_encode {
+            return false;
+        }
+        // ScreenCaptureKit can stop delivering frames as soon as motion
+        // ends. Keep the last picture until its Intel encode slot opens
+        // instead of dropping it and waiting for the idle repeat.
+        if ffmpeg::limits_intel_h264(self.codec)
+            && self.next_emit.is_some_and(|at| Instant::now() < at)
+        {
+            return false;
+        }
+        self.pending_encode = false;
+        let Some(job) = self.newest.take() else {
+            return false;
+        };
+        self.encode(&job, wire);
+        self.newest = Some(job);
+        true
     }
 
     /// Answers the snapshot request whose wait is over, from a copy of the
@@ -367,6 +405,7 @@ impl RamPipeline {
 
     /// Forgets the picture of a stream that ended.
     fn drop_newest(&mut self) {
+        self.pending_encode = false;
         if let Some(job) = self.newest.take() {
             self.frames.recycle(job.nv12);
         }
@@ -385,6 +424,7 @@ impl Pipeline for RamPipeline {
         self.codec = codecs.resolve(request.config.codec);
         self.dims = (request.width, request.height);
         self.drop_newest();
+        self.frames.clear();
         self.quality = self.stream_quality(request.config);
         let encoder = self
             .open_encoder(self.quality)
@@ -443,6 +483,7 @@ impl Pipeline for RamPipeline {
         self.dims = (0, 0);
         self.next_emit = None;
         self.drop_newest();
+        self.frames.clear();
         self.snapshots.stream_stopped();
     }
 
@@ -469,22 +510,16 @@ impl Pipeline for RamPipeline {
         let wait = if commands_left {
             Duration::ZERO
         } else {
-            self.snapshots
-                .due_in()
-                .map_or(FRAME_WAIT, |due| due.min(FRAME_WAIT))
+            [self.snapshots.due_in(), self.encode_due_in()]
+                .into_iter()
+                .flatten()
+                .fold(FRAME_WAIT, Duration::min)
         };
-        // ScreenCaptureKit can stop delivering frames as soon as motion
-        // ends. Keep the last picture until its Intel encode slot opens
-        // instead of dropping it and waiting for the idle repeat.
-        let ready_at = self
-            .next_emit
-            .filter(|_| ffmpeg::limits_intel_h264(self.codec));
-        match self.frames.pop_timeout(wait, ready_at) {
-            None => wire.ping_if_due(),
-            Some(job) => {
-                self.encode(&job, wire);
-                self.keep(job);
-            }
+        if let Some(job) = self.frames.pop_timeout(wait) {
+            self.accept(job);
+        }
+        if !self.flush_pending(wire) {
+            wire.ping_if_due();
         }
         self.serve_snapshot();
         let (idle, late) = self.frames.take_counts();
@@ -498,6 +533,19 @@ impl Pipeline for RamPipeline {
 mod tests {
     use super::*;
 
+    fn test_frame(capture_us: u64, fresh: bool, keyframe_resend: bool) -> FrameJob {
+        FrameJob {
+            nv12: vec![capture_us as u8; 4],
+            width: 1920,
+            height: 1080,
+            capture_us,
+            capture_wait: Duration::ZERO,
+            convert: Duration::ZERO,
+            fresh,
+            keyframe_resend,
+        }
+    }
+
     /// A command queued while the worker serves the ones before it wakes
     /// the worker before it starts to wait for a frame; the wait must not
     /// run its full FRAME_WAIT then.
@@ -506,40 +554,48 @@ mod tests {
         let frames = FrameMailbox::default();
         frames.wake();
         let started = Instant::now();
-        assert!(frames.pop_timeout(FRAME_WAIT, None).is_none());
+        assert!(frames.pop_timeout(FRAME_WAIT).is_none());
         let waited = started.elapsed();
         assert!(waited < FRAME_WAIT / 10, "waited {waited:?}");
         // The wake is used up: the next wait runs its course.
         let started = Instant::now();
-        assert!(frames
-            .pop_timeout(Duration::from_millis(20), None)
-            .is_none());
+        assert!(frames.pop_timeout(Duration::from_millis(20)).is_none());
         assert!(started.elapsed() >= Duration::from_millis(20));
     }
 
     #[test]
-    fn a_rate_limit_keeps_the_latest_frame_even_if_no_more_arrive() {
+    fn clear_drops_a_pending_frame_and_recycles_its_buffer() {
         let frames = FrameMailbox::default();
-        let frame = |capture_us| FrameJob {
-            nv12: Vec::new(),
-            width: 1920,
-            height: 1080,
-            capture_us,
-            capture_wait: Duration::ZERO,
-            convert: Duration::ZERO,
-            fresh: true,
-            keyframe_resend: false,
-        };
-        let future = Instant::now() + FRAME_WAIT;
-        frames.push(frame(1));
-        assert!(frames.pop_timeout(Duration::ZERO, Some(future)).is_none());
-        frames.push(frame(2));
-        frames.wake();
-        assert!(frames.pop_timeout(FRAME_WAIT, Some(future)).is_none());
+        frames.push(test_frame(1, true, false));
+        frames.clear();
+        assert!(frames.pop_timeout(Duration::ZERO).is_none());
+        assert_eq!(frames.take_buffer(), vec![1; 4]);
+    }
 
-        let ready = Instant::now() + Duration::from_millis(20);
-        let newest = frames.pop_timeout(FRAME_WAIT, Some(ready)).unwrap();
-        assert!(Instant::now() >= ready);
+    #[test]
+    fn accept_updates_newest_and_preserves_pending_flags_before_encode() {
+        let frames = Arc::new(FrameMailbox::default());
+        let mut pipeline = RamPipeline::new(Arc::clone(&frames), FailureSlot::default());
+        pipeline.dims = (1920, 1080);
+        pipeline.codec = VideoCodec::H264;
+        pipeline.next_emit = Some(Instant::now() + Duration::from_millis(50));
+
+        pipeline.accept(test_frame(1, true, true));
+        pipeline.pending_encode = true;
+        assert_eq!(pipeline.newest.as_ref().unwrap().capture_us, 1);
+
+        // A later frame arriving before next_emit updates newest immediately
+        // for snapshots while keeping the pending keyframe/fresh flags.
+        pipeline.accept(test_frame(2, false, false));
+        let newest = pipeline.newest.as_ref().unwrap();
         assert_eq!(newest.capture_us, 2);
+        assert!(newest.fresh);
+        assert!(newest.keyframe_resend);
+        assert_eq!(frames.take_buffer(), vec![1; 4]);
+
+        if ffmpeg::limits_intel_h264(pipeline.codec) {
+            pipeline.pending_encode = true;
+            assert!(pipeline.encode_due_in().is_some());
+        }
     }
 }

@@ -336,7 +336,7 @@ mod platform {
         if !active.contains(&target_id) || !select::is_kvm_display(target_id) {
             return Err(format!("{display_name} is not an active KVM display").into());
         }
-        let unmirror = target.mirrors_display() != CGDisplay::null_display().id;
+        let unmirror = target.is_in_mirror_set();
         let origin = target.bounds().origin;
         let restore_primary =
             restore_primary && (!target.is_main() || origin.x != 0.0 || origin.y != 0.0);
@@ -376,23 +376,28 @@ mod platform {
         others: &[CGDisplay],
         config: &CGDisplayConfigRef,
     ) -> Result<(), String> {
-        let target_bounds = target.bounds();
+        let to_bounds = |display: &CGDisplay| {
+            let bounds = display.bounds();
+            Bounds {
+                x: bounds.origin.x as i32,
+                y: bounds.origin.y as i32,
+                width: bounds.size.width as i32,
+                height: bounds.size.height as i32,
+            }
+        };
+        let independent: Vec<_> = others
+            .iter()
+            .filter(|display| display.mirrors_display() == CGDisplay::null_display().id)
+            .collect();
+        let other_bounds: Vec<_> = independent
+            .iter()
+            .map(|display| to_bounds(display))
+            .collect();
+        let origins = rebase_origins(to_bounds(target), &other_bounds);
         target
             .configure_display_mirror_of_display(config, &CGDisplay::null_display())
             .map_err(|error| format!("could not unmirror macOS display: {error}"))?;
-        for display in others {
-            if display.mirrors_display() != CGDisplay::null_display().id {
-                continue;
-            }
-            let bounds = display.bounds();
-            let x = (bounds.origin.x - target_bounds.origin.x) as i32;
-            let y = (bounds.origin.y - target_bounds.origin.y) as i32;
-            // The reference display of a mirror occupies the same origin.
-            let x = if (x, y) == (0, 0) {
-                target_bounds.size.width as i32
-            } else {
-                x
-            };
+        for (display, (x, y)) in independent.into_iter().zip(origins) {
             display
                 .configure_display_origin(config, x, y)
                 .map_err(|error| format!("could not rebase macOS display: {error}"))?;
@@ -565,6 +570,114 @@ mod platform {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Bounds {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Bounds {
+    fn overlaps(self, other: Self) -> bool {
+        self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+}
+
+/// New origins for non-mirrored displays when `target` moves to `(0, 0)`.
+/// Keeps relative positions by translating when `target` is already separate;
+/// when unmirroring would overlap an existing display, shifts all other
+/// displays together to the right of `target` so no requested bounds collide.
+#[cfg(any(target_os = "macos", test))]
+fn rebase_origins(target: Bounds, others: &[Bounds]) -> Vec<(i32, i32)> {
+    let primary = Bounds {
+        x: 0,
+        y: 0,
+        width: target.width,
+        height: target.height,
+    };
+    let shifted: Vec<_> = others
+        .iter()
+        .map(|&bounds| Bounds {
+            x: bounds.x - target.x,
+            y: bounds.y - target.y,
+            ..bounds
+        })
+        .collect();
+    if shifted.iter().any(|bounds| bounds.overlaps(primary)) {
+        let min_x = shifted.iter().map(|bounds| bounds.x).min().unwrap_or(0);
+        let dx = target.width - min_x;
+        shifted.into_iter().map(|b| (b.x + dx, b.y)).collect()
+    } else {
+        shifted.into_iter().map(|b| (b.x, b.y)).collect()
+    }
+}
+
+#[cfg(test)]
+mod rebase_tests {
+    use super::{rebase_origins, Bounds};
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Bounds {
+        Bounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn assert_non_overlapping(target: Bounds, others: &[Bounds], origins: &[(i32, i32)]) {
+        let mut placed = vec![rect(0, 0, target.width, target.height)];
+        placed.extend(
+            others
+                .iter()
+                .zip(origins)
+                .map(|(b, &(x, y))| rect(x, y, b.width, b.height)),
+        );
+        for (i, a) in placed.iter().enumerate() {
+            for b in &placed[i + 1..] {
+                assert!(!a.overlaps(*b), "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn extended_displays_translate_relative_to_returning_primary() {
+        let target = rect(1920, 0, 2560, 1440);
+        let others = [rect(0, 0, 1920, 1080)];
+        let origins = rebase_origins(target, &others);
+        assert_eq!(origins, vec![(-1920, 0)]);
+        assert_non_overlapping(target, &others, &origins);
+    }
+
+    #[test]
+    fn unmirroring_with_a_third_display_avoids_colliding_origins() {
+        let target = rect(0, 0, 1920, 1080);
+        let others = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
+        let origins = rebase_origins(target, &others);
+        assert_eq!(origins, vec![(1920, 0), (3840, 0)]);
+        assert_non_overlapping(target, &others, &origins);
+    }
+
+    #[test]
+    fn unmirroring_preserves_displays_on_both_sides_without_overlap() {
+        let target = rect(0, 0, 1920, 1080);
+        let others = [
+            rect(-1920, 0, 1920, 1080),
+            rect(0, 0, 1920, 1080),
+            rect(1920, 0, 1920, 1080),
+        ];
+        let origins = rebase_origins(target, &others);
+        assert_eq!(origins, vec![(1920, 0), (3840, 0), (5760, 0)]);
+        assert_non_overlapping(target, &others, &origins);
     }
 }
 
